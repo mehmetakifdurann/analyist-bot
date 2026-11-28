@@ -104,6 +104,39 @@ class ExecutorTests(unittest.TestCase):
 
 
 class DailySwingTests(unittest.TestCase):
+    def test_ema_four_hour_runs_only_at_completed_boundaries_and_records_fill(self):
+        from live.__main__ import run
+        from live.strategy import DailySwing
+        from live.stream import candle_at
+
+        hours = tuple(candle_at(i*H, [100+i//4,101+i//4,99+i//4,100+i//4,1])
+                      for i in range(52*24))
+        strategy = DailySwing("ema-4h")
+        quote = Book(1,D("411"),D("411.01"),D(20),D(20))
+        self.assertIsNone(strategy.on_close(hours[:-1],quote))
+        self.assertIsNone(strategy.on_close(hours[-208:],quote))
+        self.assertIsNotNone(strategy.on_close(hours,quote))
+        self.assertIsNotNone(strategy.on_close(hours[:-4],quote))
+        stats = dict(warmup_candles=0,closed_1h_candles=0,backfilled_candles=0,
+                     utc_daily_closes=0,entry_signals=0,daily_decisions=[])
+        with tempfile.TemporaryDirectory() as tmp:
+            state = State(Path(tmp)/"paper.sqlite3","197.43")
+            try:
+                engine = PaperExecutor(state,Filters(D(".0001"),D(".0001"),D("5"),D(".01")))
+                closing = len(hours)*3600
+                clock = iter((closing,closing+1))
+                crossing = Book(2,D("410.89"),D("410.90"),D(20),D(20))
+                run([History(hours[:-1],True),History(hours,False),quote,crossing],
+                    engine,strategy,Mock(),clock=lambda:next(clock),stats=stats,
+                    risk_overlay=True,mc_paths=False)
+                decision, = stats["four_hour_decisions"]
+                self.assertEqual(decision["trade_ticket"]["risk_check"],"PASS")
+                self.assertEqual(stats["entry_signals"],1)
+                kinds = {row[0] for row in state.db.execute("SELECT kind FROM events")}
+                self.assertTrue({"submitted","filled"} <= kinds)
+            finally:
+                state.db.close()
+
     def test_shared_daily_signal_uses_only_closed_utc_days(self):
         from datetime import datetime, timedelta, timezone
         from spot_data import Candle

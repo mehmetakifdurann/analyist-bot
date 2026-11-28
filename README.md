@@ -128,6 +128,49 @@ Compose retains up to three log files of 10 MB each. The health check verifies S
 
 EMA paper entries are evaluated against seven checks, including a 0.5% planned risk per trade, a 25% position cap, and a 1% daily entry lock. Startup requests 4,321 closed hourly candles for Monte Carlo analysis. The default `--mc-seed` is 42. Gaps in the 180-day history are reported on the trade ticket. Tickets and fills are recorded in the SQLite event ledger and sent to configured notification channels. The EMA profit reference is used for analysis and does not create a sell order. [Method and parity results](PAXG_EDGE_V3.md#ema-1d-risk-kapısı-ve-timemachine)
 
+### Higher-frequency EMA paper experiment
+
+`ema-4h` evaluates entries at six UTC candle closes per day. It uses 4H EMA20 and SMA50 for the signal, a 4H ATR for the initial stop, and a daily ATR for the trailing stop. Both timeframes require complete candle history. The four-hour maker order lifetime, 0.5% risk limit, 25% position cap, and 1% daily entry lock apply. Use a separate ledger for the experiment.
+
+```sh
+python -m live --mode paper --strategy ema-4h --db ema-4h.sqlite3
+```
+
+Historical PAXGUSDT paper replay with a starting balance of 197.43083003 USDT. Both synthetic intrabar price paths returned the same results shown below. The model includes a 2 bps quoted spread, a 10 bps maker fee, 2 bps fill penetration, and a 10 bps taker fee plus 2 bps slippage on stop exits.
+
+| UTC test window | Strategy | Orders / fills | Closed trades | Net return | Profit factor | Max drawdown |
+|---|---|---:|---:|---:|---:|---:|
+| Nov 26, 2024 to Nov 26, 2026 | EMA 1D | 26 / 24 | 24 | +3.00% | 1.74 | 2.54% |
+| Nov 26, 2024 to Nov 26, 2026 | EMA 4H | 42 / 37 | 37 | +4.99% | 1.42 | 6.34% |
+| May 26 to Nov 26, 2026 | EMA 1D | 2 / 2 | 2 | +0.07% | 1.16 | 0.96% |
+| May 26 to Nov 26, 2026 | EMA 4H | 11 / 9 | 9 | −1.46% | 0.62 | 3.22% |
+
+The six-month window overlaps the two-year window. The candidate was selected using historical comparisons, and the replay models quotes from candles. EMA 4H remains opt-in because it lost money in the recent window and increased drawdown. EMA 1D remains the default.
+
+Reproduce the comparison with the same PAXGUSDT archive used by V3.
+
+```sh
+python3 - <<'REPLAY'
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+
+from paper_parity import parity
+from paxg_edge_v2 import read
+
+bars = read(Path("data/training/PAXGUSDT_1h.csv"))
+end = datetime(2026, 11, 26, tzinfo=timezone.utc)
+for start in (datetime(2024, 11, 26, tzinfo=timezone.utc),
+              datetime(2026, 5, 26, tzinfo=timezone.utc)):
+    for strategy in ("ema-1d", "ema-4h"):
+        for high_first in (False, True):
+            result = parity(bars, strategy, high_first, ttl_seconds=14400,
+                            risk_overlay=True, start=start, end=end,
+                            cash_usdt=Decimal("197.43083003"))
+            print(start.date(), strategy, high_first, result)
+REPLAY
+```
+
 ### 10-hour live paper test
 
 To observe the daily EMA decision, include the 00:00 UTC close in the test window. Run the following from the project directory with a separate SQLite ledger and unused output paths. The command converts a virtual TRY 10,000 budget at the public USDT/TRY ask, with a modeled conversion fee of 0.10%.

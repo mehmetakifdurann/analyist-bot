@@ -69,14 +69,19 @@ def run(feed: Iterable[Book | History], executor: ExecutionAdapter, strategy: St
             if isinstance(strategy, DailySwing):
                 view = strategy.view(event.candles)
                 last_hour = event.candles[-1].time
-                close_time = (last_hour+timedelta(hours=1)).replace(hour=0)
-                last_signal = {"time": (close_time-timedelta(days=1)).isoformat(),
+                close_hour = last_hour+timedelta(hours=1)
+                close_time = close_hour-timedelta(hours=close_hour.hour % strategy.period)
+                trail_view = view if strategy.period == 24 else strategy.view(event.candles, 24)
+                last_signal = {"time": (close_time-timedelta(hours=strategy.period)).isoformat(),
                                "closed_at_utc": close_time.isoformat(),
                                "strategy": strategy.kind,
                                "entry": view.flags[strategy.flag] if view else None}
                 if view is None:
-                    last_signal["reason"] = "missing_complete_daily_history"
-                elif strategy.kind == "ema-1d":
+                    last_signal["reason"] = ("missing_complete_daily_history" if strategy.period == 24
+                                             else "missing_complete_4h_history")
+                elif trail_view is None:
+                    last_signal.update(entry=None, reason="missing_complete_daily_history")
+                elif strategy.uses_ema:
                     last_signal["indicators"] = {
                         "close": view.close, "ema20": view.ema,
                         "prior_ema20": view.previous_ema, "sma50": view.sma50,
@@ -86,15 +91,14 @@ def run(feed: Iterable[Book | History], executor: ExecutionAdapter, strategy: St
                         "ema20_above_sma50": view.ema > view.sma50,
                         "ema20_nondecreasing": view.ema >= view.previous_ema,
                     }
+                if trail_view:
+                    trail = event.candles, D(str(trail_view.atr))
                 if view:
-                    trail = event.candles, D(str(view.atr))
-                    if event.warmup or event.candles[-1].time.hour == 23:
-                        context = strategy.view(event.candles,4)
-                        logging.info("closed daily signal=%s ATR=%.4f 4h_up=%s",
-                                     json.dumps(last_signal), view.atr,
-                                     context.up if context else None)
-                elif event.warmup or last_hour.hour == 23:
-                    logging.warning("closed daily signal=%s", json.dumps(last_signal))
+                    if event.warmup or close_time == close_hour:
+                        logging.info("closed %dh signal=%s ATR=%.4f",
+                                     strategy.period, json.dumps(last_signal), view.atr)
+                elif event.warmup or close_time == close_hour:
+                    logging.warning("closed %dh signal=%s", strategy.period, json.dumps(last_signal))
             if event.warmup:
                 closed = None
                 logging.info("warmup/backfill: %d closed candles through %s",
@@ -113,19 +117,20 @@ def run(feed: Iterable[Book | History], executor: ExecutionAdapter, strategy: St
         if closed:
             opened = stamp(closed[-1])
             age = now - (opened//1000+3600)
-            daily = (stats is not None and isinstance(strategy, DailySwing)
-                     and closed[-1].time.hour == 23)
-            if daily:
+            signal_close = (stats is not None and isinstance(strategy, DailySwing)
+                            and (closed[-1].time.hour + 1) % strategy.period == 0)
+            if signal_close:
                 decision = {"closed_at_utc": (closed[-1].time+timedelta(hours=1)).isoformat(),
                             "signal": last_signal, "fresh_quote": -5 <= age <= 90,
                             "trade_ticket": None}
-                stats["daily_decisions"].append(decision)
+                stats.setdefault("four_hour_decisions" if strategy.period == 4 else "daily_decisions",
+                                 []).append(decision)
             if -5 <= age <= 90:
                 intent = strategy.on_close(closed,event)
                 if not isinstance(strategy, DailySwing):
                     last_signal = {"time": closed[-1].time.isoformat(), "entry": intent is not None}
                 context = None
-                if risk_overlay and intent and isinstance(strategy, DailySwing) and strategy.kind == "ema-1d":
+                if risk_overlay and intent and isinstance(strategy, DailySwing) and strategy.uses_ema:
                     ranges = [c.high-c.low for c in closed[-21:]]
                     typical = median(ranges[:-1]) if len(ranges) == 21 else D(0)
                     reference = intent.target or intent.limit+2*(intent.limit-intent.stop)
@@ -140,7 +145,7 @@ def run(feed: Iterable[Book | History], executor: ExecutionAdapter, strategy: St
                           else executor.submit(opened,intent,event,now))
                 if stats is not None and intent is not None:
                     stats["entry_signals"] += 1
-                if daily:
+                if signal_close:
                     decision["trade_ticket"] = signal
                 if signal:
                     logging.info("paper entry %s",json.dumps(signal))
@@ -171,7 +176,7 @@ def run(feed: Iterable[Book | History], executor: ExecutionAdapter, strategy: St
 def main() -> None:
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--mode", choices=("paper","testnet","live"), default="paper")
-    cli.add_argument("--strategy", choices=("observe","demo-pullback","donchian-1d","keltner-1d","ema-1d"), default="ema-1d")
+    cli.add_argument("--strategy", choices=("observe","demo-pullback","donchian-1d","keltner-1d","ema-1d","ema-4h"), default="ema-1d")
     cli.add_argument("--db", type=Path, default=Path(os.getenv("PAPER_DB","paper.sqlite3")))
     cli.add_argument("--cash", type=D, default=D(os.getenv("PAPER_CASH","10000")))
     cli.add_argument("--daily-loss", type=D, default=D(os.getenv("PAPER_DAILY_LOSS","0.01")))
@@ -230,7 +235,7 @@ def main() -> None:
                  websocket_connections=0, websocket_disconnects=0, websocket_connect_failures=0,
                  websocket_rotations=0, utc_daily_closes=0, entry_signals=0, last_signal=None, daily_decisions=[])
     url = PUBLIC_FALLBACK if args.public_stream else URL
-    feed = events(url,notifier.publish,HISTORY_HOURS+1 if args.strategy == "ema-1d"
+    feed = events(url,notifier.publish,HISTORY_HOURS+1 if isinstance(strategy, DailySwing) and strategy.uses_ema
                   else getattr(strategy,"warmup_hours",250),
                   deadline=deadline,stats=stats if deadline is not None else None)
     interrupted = False

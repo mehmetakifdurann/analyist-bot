@@ -22,9 +22,10 @@ END = datetime(2026, 11, 26, tzinfo=timezone.utc)
 
 def parity(bars: list[Bar], name: str, high_first: bool = False, *,
            ttl_seconds: int = 3600, position_cap: D = D(".25"),
-           risk_overlay: bool = False) -> dict:
+           risk_overlay: bool = False, start: datetime = START, end: datetime = END,
+           cash_usdt: D = D("10000")) -> dict:
     strategy = DailySwing(name, ttl_seconds=ttl_seconds)
-    state = State(Path(":memory:"), "10000")
+    state = State(Path(":memory:"), str(cash_usdt))
     # Fixed PAXG filter snapshot. Historical filters and book quantities are unavailable.
     executor = PaperExecutor(state, Filters(D(".0001"), D(".0001"), D("5"), D(".01")), position_cap=position_cap)
     history: deque[Candle] = deque(maxlen=strategy.warmup_hours)
@@ -37,15 +38,15 @@ def parity(bars: list[Bar], name: str, high_first: bool = False, *,
         previous = None
         update = 0
         for bar in bars:
-            if bar.time >= END:
+            if bar.time >= end:
                 break
             if previous is not None and bar.time-previous != HOUR:
                 history.clear()
-                if bar.time >= START:
+                if bar.time >= start:
                     gaps += 1
-            ready = bar.time >= START
+            ready = bar.time >= start
             if ready and history:
-                yield History(tuple(history), warmup=previous != bar.time-HOUR or bar.time == START)
+                yield History(tuple(history), warmup=previous != bar.time-HOUR or bar.time == start)
             if ready:
                 t = int(bar.time.timestamp())
                 extremes = (bar.high, bar.low) if high_first else (bar.low, bar.high)
@@ -65,12 +66,12 @@ def parity(bars: list[Bar], name: str, high_first: bool = False, *,
         rows = state.db.execute("SELECT kind,body FROM events").fetchall()
         tickets = [json.loads(body) for kind,body in rows if kind=="trade_ticket"]
         pnl = [float(json.loads(body)["pnl"]) for kind,body in rows if kind in ("stop","target")]
-        peak = D("10000")
+        peak = cash_usdt
         drawdown = D(0)
         for mark in marks:
             peak = max(peak,mark)
             drawdown = max(drawdown,1-mark/peak)
-        closes = [D("10000"), *marks[3::4]]
+        closes = [cash_usdt, *marks[3::4]]
         ret = [float(b/a-1) for a,b in zip(closes,closes[1:])]
         with state.transaction() as wallet:
             return {**metrics(ret,pnl,float(drawdown)),
